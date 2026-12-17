@@ -1,0 +1,1675 @@
+import asyncio
+from html import escape
+from itertools import groupby
+import io
+import json
+import logging
+import math
+import os
+import random
+import re
+import time
+import urllib.request
+
+from aiohttp import web
+from telegram import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    InlineQueryResultPhoto,
+    Update,
+)
+from telegram.ext import (
+    Application,
+    CallbackContext,
+    CallbackQueryHandler,
+    CommandHandler,
+    InlineQueryHandler,
+    MessageHandler,
+    filters as tg_filters,
+)
+
+# ==========================================
+# ၁။ အဓိက ထည့်သွင်းရမယ့် Config များ
+# ==========================================
+BOT_TOKEN = "9133302589:AAFII8vPrk3CneGzta6DBzIU2B1IXTMns0Y"
+CARD_CHANNEL_ID = "-1004325257930"     # Card တင်မယ့် Channel ID
+DATA_CHANNEL_ID = "-1003842623324"     # User Data & Bot Data သိမ်းမယ့် Channel ID သပ်သပ်
+ADMIN_ID = 8635066797
+
+DATA_FILE = "bot_data.json"
+SYNC_DEBOUNCE_SECONDS = 5
+HOST = "0.0.0.0"
+PORT = int(os.environ.get("PORT", 10000))
+
+
+# ==========================================
+# Logging & State Setup
+# ==========================================
+logging.basicConfig(
+    format="%(asctime)s - %(levelname)s - %(name)s - %(message)s",
+    handlers=[logging.FileHandler("log.txt"), logging.StreamHandler()],
+    level=logging.INFO,
+)
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("aiohttp.access").setLevel(logging.WARNING)
+LOGGER = logging.getLogger(__name__)
+
+storage_lock = asyncio.Lock()
+_bot_instance = None
+_state_cache: dict | None = None
+_dirty_flag = False
+_sync_task: asyncio.Task | None = None
+_last_channel_message_id: int | None = None
+
+
+def _default_data() -> dict:
+    return {
+        "seq": 0,
+        "characters": {},       # char_id -> {"id", "name", "anime", "rarity", "event", "img_url", "message_id"}
+        "users": {},            # str(user_id) -> {"id", "first_name", "username", "tokens", "characters", "favorites"}
+        "groups": {},           # str(chat_id) -> {"group_id", "group_name", "count", "message_frequency"}
+        "group_users": {},      # f"{chat_id}:{user_id}" -> {"group_id", "user_id", "first_name", "username", "count"}
+        "sudo_users": {},       # str(user_id) -> {"id", "user_id", "username", "sudo_title"}
+    }
+
+
+def _normalize_data(raw: dict) -> dict:
+    base = _default_data()
+    if isinstance(raw, dict):
+        for k in base:
+            if k in raw and isinstance(raw[k], type(base[k])):
+                base[k] = raw[k]
+    return base
+
+
+def _read_local_file() -> dict | None:
+    if not os.path.exists(DATA_FILE):
+        return None
+    try:
+        with open(DATA_FILE, "r", encoding="utf-8") as f:
+            return _normalize_data(json.load(f))
+    except Exception as e:
+        LOGGER.error(f"Failed to read local {DATA_FILE}: {e}")
+        return None
+
+
+def _write_local_file(data: dict) -> None:
+    tmp_file = f"{DATA_FILE}.tmp"
+    with open(tmp_file, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    os.replace(tmp_file, DATA_FILE)
+
+
+async def _load_from_data_channel(bot) -> dict | None:
+    global _last_channel_message_id
+    if not DATA_CHANNEL_ID or DATA_CHANNEL_ID == "-1009876543210":
+        return None
+
+    candidate_ids = []
+    if _last_channel_message_id:
+        for mid in range(
+            _last_channel_message_id, max(0, _last_channel_message_id - 10), -1
+        ):
+            candidate_ids.append(mid)
+
+    for mid in candidate_ids:
+        try:
+            probe = await bot.forward_message(
+                chat_id=DATA_CHANNEL_ID,
+                from_chat_id=DATA_CHANNEL_ID,
+                message_id=mid,
+            )
+            doc = probe.document
+            file_name = (doc.file_name or "") if doc else ""
+            if doc and (file_name == DATA_FILE or file_name.endswith(".json")):
+                tg_file = await bot.get_file(doc.file_id)
+                buf = io.BytesIO()
+                await tg_file.download_to_memory(out=buf)
+                buf.seek(0)
+                parsed = json.loads(buf.read().decode("utf-8"))
+                _last_channel_message_id = mid
+                try:
+                    await bot.delete_message(
+                        chat_id=DATA_CHANNEL_ID, message_id=probe.message_id
+                    )
+                except Exception:
+                    pass
+                LOGGER.info(f"Loaded user/bot data from DATA_CHANNEL_ID (msg_id={mid})")
+                return _normalize_data(parsed)
+            try:
+                await bot.delete_message(
+                    chat_id=DATA_CHANNEL_ID, message_id=probe.message_id
+                )
+            except Exception:
+                pass
+        except Exception:
+            continue
+    return None
+
+
+async def init_storage(bot) -> None:
+    global _bot_instance, _state_cache
+    _bot_instance = bot
+    async with storage_lock:
+        local_data = _read_local_file()
+        if local_data is not None:
+            _state_cache = local_data
+            LOGGER.info("Initialized storage from local bot_data.json")
+            return
+
+        channel_data = await _load_from_data_channel(bot)
+        if channel_data is not None:
+            _state_cache = channel_data
+            _write_local_file(channel_data)
+            return
+
+        _state_cache = _default_data()
+        _write_local_file(_state_cache)
+        LOGGER.info("Initialized fresh storage")
+
+
+def get_data() -> dict:
+    global _state_cache
+    if _state_cache is None:
+        _state_cache = _read_local_file() or _default_data()
+    return _state_cache
+
+
+def _schedule_channel_sync() -> None:
+    global _sync_task
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    if _sync_task is None or _sync_task.done():
+        _sync_task = loop.create_task(_debounced_sync_worker())
+
+
+async def _debounced_sync_worker() -> None:
+    global _dirty_flag, _last_channel_message_id
+    try:
+        await asyncio.sleep(SYNC_DEBOUNCE_SECONDS)
+        while True:
+            async with storage_lock:
+                if not _dirty_flag:
+                    return
+                snapshot = json.loads(json.dumps(get_data(), ensure_ascii=False))
+                _dirty_flag = False
+
+            if _bot_instance and DATA_CHANNEL_ID and DATA_CHANNEL_ID != "-1009876543210":
+                try:
+                    payload = json.dumps(
+                        snapshot, ensure_ascii=False, indent=2
+                    ).encode("utf-8")
+                    bio = io.BytesIO(payload)
+                    bio.name = DATA_FILE
+                    user_count = len(snapshot.get("users", {}))
+                    char_count = len(snapshot.get("characters", {}))
+                    sent = await _bot_instance.send_document(
+                        chat_id=DATA_CHANNEL_ID,
+                        document=bio,
+                        caption=(
+                            f"📦 <b>Bot Data Backup</b>\n"
+                            f"• Users: <code>{user_count}</code>\n"
+                            f"• Cards: <code>{char_count}</code>\n"
+                            f"• Updated: <code>{int(time.time())}</code>"
+                        ),
+                        parse_mode="HTML",
+                    )
+                    if (
+                        _last_channel_message_id
+                        and _last_channel_message_id != sent.message_id
+                    ):
+                        try:
+                            await _bot_instance.delete_message(
+                                chat_id=DATA_CHANNEL_ID,
+                                message_id=_last_channel_message_id,
+                            )
+                        except Exception:
+                            pass
+                    _last_channel_message_id = sent.message_id
+                except Exception as e:
+                    LOGGER.warning(f"Failed to sync data to DATA_CHANNEL_ID: {e}")
+                    async with storage_lock:
+                        _dirty_flag = True
+                    await asyncio.sleep(15)
+                    continue
+
+            async with storage_lock:
+                if not _dirty_flag:
+                    return
+    except asyncio.CancelledError:
+        pass
+
+
+def mark_dirty_and_save(data: dict) -> None:
+    global _state_cache, _dirty_flag
+    _state_cache = data
+    _write_local_file(data)
+    _dirty_flag = True
+    _schedule_channel_sync()
+
+
+async def flush_channel_now() -> bool:
+    global _dirty_flag, _last_channel_message_id
+    async with storage_lock:
+        snapshot = json.loads(json.dumps(get_data(), ensure_ascii=False))
+        _write_local_file(snapshot)
+        _dirty_flag = False
+
+    if not _bot_instance or not DATA_CHANNEL_ID or DATA_CHANNEL_ID == "-1009876543210":
+        return False
+
+    payload = json.dumps(snapshot, ensure_ascii=False, indent=2).encode("utf-8")
+    bio = io.BytesIO(payload)
+    bio.name = DATA_FILE
+    sent = await _bot_instance.send_document(
+        chat_id=DATA_CHANNEL_ID,
+        document=bio,
+        caption=(
+            f"📦 <b>Bot Data Backup (Manual Sync)</b>\n"
+            f"• Users: <code>{len(snapshot.get('users', {}))}</code>\n"
+            f"• Cards: <code>{len(snapshot.get('characters', {}))}</code>\n"
+            f"• Updated: <code>{int(time.time())}</code>"
+        ),
+        parse_mode="HTML",
+    )
+    if _last_channel_message_id and _last_channel_message_id != sent.message_id:
+        try:
+            await _bot_instance.delete_message(
+                chat_id=DATA_CHANNEL_ID, message_id=_last_channel_message_id
+            )
+        except Exception:
+            pass
+    _last_channel_message_id = sent.message_id
+    return True
+
+
+# ==========================================
+# Spawn, Grab & /w Reveal
+# ==========================================
+locks = {}
+last_characters = {}
+sent_characters = {}
+first_correct_guesses = {}
+message_counts = {}
+last_user = {}
+warned_users = {}
+pending_gifts = {}
+pending_trades_map = {}
+
+
+async def is_admin_or_sudo(user_id: int) -> bool:
+    if int(user_id) == int(ADMIN_ID):
+        return True
+    async with storage_lock:
+        data = get_data()
+        return str(user_id) in data["sudo_users"]
+
+
+def mention_html(user_id, name):
+    return f'<a href="tg://user?id={user_id}">{escape(str(name))}</a>'
+
+
+async def message_counter(update: Update, context: CallbackContext) -> None:
+    if not update.message or not update.effective_chat or not update.effective_user:
+        return
+
+    chat_id = str(update.effective_chat.id)
+    user_id = update.effective_user.id
+
+    if chat_id not in locks:
+        locks[chat_id] = asyncio.Lock()
+    lock = locks[chat_id]
+
+    async with lock:
+        async with storage_lock:
+            data = get_data()
+            group_info = data["groups"].get(chat_id, {})
+            message_frequency = group_info.get("message_frequency", 100)
+
+        if chat_id in last_user and last_user[chat_id]["user_id"] == user_id:
+            last_user[chat_id]["count"] += 1
+            if last_user[chat_id]["count"] >= 10:
+                if (
+                    user_id in warned_users
+                    and time.time() - warned_users[user_id] < 600
+                ):
+                    return
+                await update.message.reply_text(
+                    f"⚠️ 𝘿𝙤𝙣'𝙩 𝙎𝙥𝙖𝙢 {update.effective_user.first_name}...\n"
+                    f"𝙔𝙤𝙪𝙧 𝙈𝙚𝙨𝙨𝙖𝙜𝙚𝙨 𝙒𝙞𝙡𝙡 𝙗𝙚 𝙞𝙜𝙣𝙤𝙧𝙚𝙙 𝙛𝙤𝙧 10 𝙈𝙞𝙣𝙪𝙩𝙚𝙨..."
+                )
+                warned_users[user_id] = time.time()
+                return
+        else:
+            last_user[chat_id] = {"user_id": user_id, "count": 1}
+
+        message_counts[chat_id] = message_counts.get(chat_id, 0) + 1
+
+        if message_counts[chat_id] % message_frequency == 0:
+            await send_image(update, context)
+            message_counts[chat_id] = 0
+
+
+async def send_image(update: Update, context: CallbackContext) -> None:
+    chat_id = update.effective_chat.id
+    async with storage_lock:
+        data = get_data()
+        all_characters = list(data["characters"].values())
+
+    if not all_characters:
+        return
+
+    if chat_id not in sent_characters:
+        sent_characters[chat_id] = []
+
+    if len(sent_characters[chat_id]) >= len(all_characters):
+        sent_characters[chat_id] = []
+
+    available = [c for c in all_characters if c["id"] not in sent_characters[chat_id]]
+    if not available:
+        sent_characters[chat_id] = []
+        available = all_characters
+
+    character = random.choice(available)
+    sent_characters[chat_id].append(character["id"])
+    last_characters[chat_id] = character
+
+    if chat_id in first_correct_guesses:
+        del first_correct_guesses[chat_id]
+
+    rarity_prefix = character.get("rarity", "✨")[0]
+    await context.bot.send_photo(
+        chat_id=chat_id,
+        photo=character["img_url"],
+        caption=(
+            f"***{rarity_prefix} ʟᴏᴏᴋ ᴀ ᴡᴀɪғᴜ ʜᴀꜱ ꜱᴘᴀᴡɴᴇᴅ !! "
+            f"ᴍᴀᴋᴇ ʜᴇʀ ʏᴏᴜʀ'ꜱ ʙʏ ɢɪᴠɪɴɢ\n/grab 𝚆𝚊𝚒𝚏𝚞 𝚗𝚊𝚖𝚎***"
+        ),
+        parse_mode="Markdown",
+    )
+
+
+async def guess(update: Update, context: CallbackContext) -> None:
+    chat_id = update.effective_chat.id
+    user = update.effective_user
+    user_id = user.id
+
+    if chat_id not in last_characters:
+        return
+
+    if chat_id in first_correct_guesses:
+        await update.message.reply_text(
+            "🚫 𝙒ᴀɪғᴜ ᴀʟʀᴇᴀᴅʏ ɢʀᴀʙʙᴇᴅ ʙʏ 𝙨ᴏᴍᴇᴏɴᴇ ᴇʟ𝙨ᴇ ⚡, 𝘽ᴇᴛᴛᴇʀ 𝙇ᴜᴄᴋ 𝙉ᴇ𝙭ᴛ 𝙏ɪᴍᴇ"
+        )
+        return
+
+    guess_text = " ".join(context.args).lower() if context.args else ""
+
+    if "()" in guess_text or "&" in guess_text:
+        await update.message.reply_text("𝙉𝙖𝙝𝙝 𝙔𝙤𝙪 𝘾𝙖𝙣'𝙩 𝙪𝙨𝙚 𝙏𝙝𝙞𝙨 𝙏𝙮𝙥𝙚𝙨 𝙤𝙛 𝙬𝙤𝙧𝙙𝙨 ❌️")
+        return
+
+    char = last_characters[chat_id]
+    name_parts = char["name"].lower().split()
+
+    if sorted(name_parts) == sorted(guess_text.split()) or any(
+        part == guess_text for part in name_parts
+    ):
+        first_correct_guesses[chat_id] = user_id
+
+        async with storage_lock:
+            data = get_data()
+            uid_key = str(user_id)
+            u_doc = data["users"].get(uid_key)
+            if not u_doc:
+                u_doc = {
+                    "id": user_id,
+                    "first_name": user.first_name,
+                    "username": user.username,
+                    "tokens": 500,
+                    "characters": [],
+                    "favorites": [],
+                }
+                data["users"][uid_key] = u_doc
+            u_doc["first_name"] = user.first_name
+            u_doc["username"] = user.username
+            u_doc.setdefault("characters", []).append(char)
+
+            gu_key = f"{chat_id}:{user_id}"
+            gu_doc = data["group_users"].get(
+                gu_key,
+                {
+                    "group_id": chat_id,
+                    "user_id": user_id,
+                    "first_name": user.first_name,
+                    "username": user.username,
+                    "count": 0,
+                },
+            )
+            gu_doc["first_name"] = user.first_name
+            gu_doc["username"] = user.username
+            gu_doc["count"] = gu_doc.get("count", 0) + 1
+            data["group_users"][gu_key] = gu_doc
+
+            g_key = str(chat_id)
+            g_doc = data["groups"].get(
+                g_key,
+                {
+                    "group_id": chat_id,
+                    "group_name": update.effective_chat.title,
+                    "count": 0,
+                    "message_frequency": 100,
+                },
+            )
+            g_doc["group_name"] = update.effective_chat.title
+            g_doc["count"] = g_doc.get("count", 0) + 1
+            data["groups"][g_key] = g_doc
+
+            mark_dirty_and_save(data)
+
+        keyboard = [
+            [
+                InlineKeyboardButton(
+                    "🪼 ʜᴀʀᴇᴍ", switch_inline_query_current_chat=f"collection.{user_id}"
+                )
+            ]
+        ]
+        rarity_str = char.get("rarity", "✨ Normal")
+        await update.message.reply_text(
+            f'<b><a href="tg://user?id={user_id}">{escape(user.first_name)}</a></b> '
+            f"Congratulations 🎊 You grabbed a new Waifu !!✅\n\n"
+            f'🎀 𝙉𝙖𝙢𝙚: <code>{escape(char["name"])}</code> \n'
+            f'⚡ 𝘼𝙣𝙞𝙢𝙚: <code>{escape(char["anime"])}</code> \n'
+            f"{rarity_str[0]} 𝙍𝙖𝙧𝙞𝙩𝙮: <code>{escape(rarity_str[2:])}</code>\n\n"
+            f"✧⁠ Character successfully added in your harem",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(keyboard),
+        )
+    else:
+        await update.message.reply_text("𝙋𝙡𝙚𝙖𝙨𝙚 𝙒𝙧𝙞𝙩𝙚 𝘾𝙤𝙧𝙧𝙚𝙘𝙩 𝙉𝙖𝙢𝙚... ❌️")
+
+
+async def reveal_character_name(update: Update, context: CallbackContext) -> None:
+    chat_id = update.effective_chat.id
+
+    if chat_id not in last_characters:
+        await update.message.reply_text(
+            "❌ ʟᴀᴛᴇꜱᴛ ꜱᴘᴀᴡɴ ᴡᴀɪꜰᴜ ɴᴏᴛ ꜰᴏᴜɴᴅ ɪɴ ᴛʜɪꜱ ᴄʜᴀᴛ."
+        )
+        return
+
+    if chat_id in first_correct_guesses:
+        await update.message.reply_text(
+            "🚫 ᴛʜɪꜱ ᴡᴀɪꜰᴜ ʜᴀꜱ ᴀʟʀᴇᴀᴅʏ ʙᴇᴇɴ ɢʀᴀʙʙᴇᴅ."
+        )
+        return
+
+    character = last_characters[chat_id]
+    safe_name = escape(character["name"])
+    safe_anime = escape(character["anime"])
+
+    await update.message.reply_text(
+        f"🎀 <b>𝗡𝗮𝗺𝗲:</b> <code>{safe_name}</code>\n"
+        f"⚡ <b>𝗔𝗻𝗶𝗺𝗲:</b> <code>{safe_anime}</code>\n"
+        f"📋 <b>𝗖𝗼𝗽𝘆 & 𝗚𝗿𝗮𝗯:</b> <code>/grab {safe_name}</code>",
+        parse_mode="HTML",
+    )
+
+
+# ==========================================
+# Start & Favorite
+# ==========================================
+async def start(update: Update, context: CallbackContext) -> None:
+    user = update.effective_user
+    uid_key = str(user.id)
+
+    async with storage_lock:
+        data = get_data()
+        u_doc = data["users"].get(uid_key)
+        if not u_doc:
+            data["users"][uid_key] = {
+                "id": user.id,
+                "first_name": user.first_name,
+                "username": user.username,
+                "tokens": 500,
+                "characters": [],
+                "favorites": [],
+            }
+        else:
+            u_doc["first_name"] = user.first_name
+            u_doc["username"] = user.username
+        mark_dirty_and_save(data)
+
+    await update.message.reply_text(
+        f"Hey <b>{escape(user.first_name)}</b> ✨\nBot is ready!\nUse /myslave to view your collection.",
+        parse_mode="HTML",
+    )
+
+
+async def fav(update: Update, context: CallbackContext) -> None:
+    user_id = update.effective_user.id
+    if not context.args:
+        await update.message.reply_text("𝙋𝙡𝙚𝙖𝙨𝙚 𝙥𝙧𝙤𝙫𝙞𝙙𝙚 𝙒𝘼𝙄𝙁𝙐 𝙞𝙙...")
+        return
+
+    character_id = context.args[0]
+    async with storage_lock:
+        data = get_data()
+        user = data["users"].get(str(user_id))
+
+    if not user:
+        await update.message.reply_text("𝙔𝙤𝙪 𝙝𝙖𝙫𝙚 𝙣𝙤𝙩 𝙂𝙤𝙩 𝘼𝙣𝙮 𝙒𝘼𝙄𝙁𝙐 𝙮𝙚𝙩...")
+        return
+
+    character = next(
+        (c for c in user.get("characters", []) if c.get("id") == character_id), None
+    )
+    if not character:
+        await update.message.reply_text("𝙏𝙝𝙞𝙨 𝙒𝘼𝙄𝙁𝙐 𝙞𝙨 𝙉𝙤𝙩 𝙄𝙣 𝙮𝙤𝙪𝙧 𝙒𝘼𝙄𝙁𝙐 𝙡𝙞𝙨𝙩")
+        return
+
+    buttons = [
+        [
+            InlineKeyboardButton("Yes", callback_data=f"yes_{character_id}"),
+            InlineKeyboardButton("No", callback_data=f"no_{character_id}"),
+        ]
+    ]
+    await update.message.reply_photo(
+        photo=character["img_url"],
+        caption=(
+            f"<b>Do you want to make this waifu your favorite..!</b>\n"
+            f"↬ <code>{escape(character['name'])}</code> <code>({escape(character['anime'])})</code>"
+        ),
+        reply_markup=InlineKeyboardMarkup(buttons),
+        parse_mode="HTML",
+    )
+
+
+async def handle_yes(update: Update, context: CallbackContext) -> None:
+    query = update.callback_query
+    await query.answer()
+    character_id = query.data.split("_")[1]
+    async with storage_lock:
+        data = get_data()
+        u_doc = data["users"].setdefault(
+            str(query.from_user.id), {"id": query.from_user.id}
+        )
+        u_doc["favorites"] = [character_id]
+        mark_dirty_and_save(data)
+    await query.edit_message_caption(caption="Waifu marked as favorite!")
+
+
+async def handle_no(update: Update, context: CallbackContext) -> None:
+    query = update.callback_query
+    await query.answer("Okay, no worries!")
+    await query.edit_message_caption(caption="Action canceled.")
+
+
+# ==========================================
+# Time, Broadcast & Manual Channel Sync
+# ==========================================
+async def change_time(update: Update, context: CallbackContext) -> None:
+    user = update.effective_user
+    chat = update.effective_chat
+    try:
+        member = await chat.get_member(user.id)
+        if member.status not in ("administrator", "creator") and int(user.id) != int(
+            ADMIN_ID
+        ):
+            await update.message.reply_text(
+                "You do not have permission to use this command."
+            )
+            return
+
+        if len(context.args) != 1:
+            await update.message.reply_text(
+                "Incorrect format. Please use: /changetime NUMBER"
+            )
+            return
+
+        new_frequency = int(context.args[0])
+        if new_frequency < 100 or new_frequency > 10000:
+            await update.message.reply_text("Use a number between 100 and 10000.")
+            return
+
+        async with storage_lock:
+            data = get_data()
+            g_doc = data["groups"].setdefault(
+                str(chat.id),
+                {"group_id": chat.id, "group_name": chat.title, "count": 0},
+            )
+            g_doc["message_frequency"] = new_frequency
+            mark_dirty_and_save(data)
+
+        await update.message.reply_text(
+            f"Successfully changed spawn frequency to every {new_frequency} messages."
+        )
+    except Exception:
+        await update.message.reply_text("Failed to change spawn frequency.")
+
+
+async def change_time_sudo(update: Update, context: CallbackContext) -> None:
+    if int(update.effective_user.id) != int(ADMIN_ID):
+        await update.message.reply_text("You do not have permission to use this command.")
+        return
+    if len(context.args) != 1:
+        await update.message.reply_text("Incorrect format. Please use: /ctime NUMBER")
+        return
+
+    new_frequency = int(context.args[0])
+    chat = update.effective_chat
+    async with storage_lock:
+        data = get_data()
+        g_doc = data["groups"].setdefault(
+            str(chat.id),
+            {"group_id": chat.id, "group_name": chat.title, "count": 0},
+        )
+        g_doc["message_frequency"] = new_frequency
+        mark_dirty_and_save(data)
+
+    await update.message.reply_text(
+        f"Successfully changed spawn frequency to every {new_frequency} messages."
+    )
+
+
+async def broadcast(update: Update, context: CallbackContext) -> None:
+    if int(update.effective_user.id) != int(ADMIN_ID):
+        await update.message.reply_text("You are not authorized to use this command.")
+        return
+
+    message_to_broadcast = update.message.reply_to_message
+    if message_to_broadcast is None:
+        await update.message.reply_text("Please reply to a message to broadcast.")
+        return
+
+    async with storage_lock:
+        data = get_data()
+        group_ids = [g.get("group_id") for g in data["groups"].values()]
+        user_ids = [u.get("id") for u in data["users"].values()]
+
+    targets = {cid for cid in (group_ids + user_ids) if cid is not None}
+    failed_sends = 0
+    for chat_id in targets:
+        try:
+            await context.bot.forward_message(
+                chat_id=chat_id,
+                from_chat_id=message_to_broadcast.chat_id,
+                message_id=message_to_broadcast.message_id,
+            )
+        except Exception:
+            failed_sends += 1
+
+    await update.message.reply_text(
+        f"Broadcast complete. Failed to send to {failed_sends} chats/users."
+    )
+
+
+async def sync_channel_command(update: Update, context: CallbackContext) -> None:
+    if int(update.effective_user.id) != int(ADMIN_ID):
+        await update.message.reply_text("You are not authorized to use this command.")
+        return
+    ok = await flush_channel_now()
+    if ok:
+        await update.message.reply_text("✅ Data synced to DATA_CHANNEL_ID.")
+    else:
+        await update.message.reply_text(
+            "⚠️ Saved locally. Set a valid DATA_CHANNEL_ID to push to Telegram channel."
+        )
+
+
+# ==========================================
+# Check & Find
+# ==========================================
+async def check_character(update: Update, context: CallbackContext) -> None:
+    if len(context.args) != 1:
+        await update.message.reply_text(
+            "Incorrect format. Please use: /check character_id"
+        )
+        return
+
+    cid = context.args[0]
+    async with storage_lock:
+        data = get_data()
+        character = data["characters"].get(cid)
+        global_count = sum(
+            1
+            for u in data["users"].values()
+            for c in u.get("characters", [])
+            if isinstance(c, dict) and c.get("id") == cid
+        )
+
+    if not character:
+        await update.message.reply_text("Wrong id.")
+        return
+
+    rarity_str = character.get("rarity", "✨ Normal")
+    response_message = (
+        f"<b>Lᴏᴏᴋ Aᴛ Tʜɪs Wᴀɪғᴜ....!!</b>\n\n"
+        f"<b>{escape(str(character['id']))}:</b> {escape(character['name'])}\n"
+        f"<b>{escape(character['anime'])}</b>\n"
+        f"﹙<b>{rarity_str[0]} 𝙍𝘼𝙍𝙄𝙏𝙔:</b> {escape(rarity_str[2:])})"
+    )
+
+    keyboard = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    "Globally Grabbed",
+                    callback_data=f"slaves_{character['id']}_{global_count}",
+                )
+            ]
+        ]
+    )
+
+    await context.bot.send_photo(
+        chat_id=update.effective_chat.id,
+        photo=character["img_url"],
+        caption=response_message,
+        parse_mode="HTML",
+        reply_markup=keyboard,
+    )
+
+
+async def handle_callback_query(update: Update, context: CallbackContext) -> None:
+    query = update.callback_query
+    parts = query.data.split("_")
+    if parts[0] == "slaves" and len(parts) >= 3:
+        await query.answer(f"⚡️ Globally Grabbed : {parts[2]}x.", show_alert=True)
+
+
+async def find_char_command(update: Update, context: CallbackContext) -> None:
+    if len(context.args) != 1:
+        await update.message.reply_text("Incorrect format. Please use: /find name")
+        return
+
+    search_query = context.args[0].replace("-", " ").lower()
+    async with storage_lock:
+        data = get_data()
+        found = [
+            c
+            for c in data["characters"].values()
+            if search_query in c.get("name", "").lower()
+        ]
+
+    if found:
+        ids_text = ", ".join(
+            f'<code>{escape(str(c["id"]))}</code>' for c in found
+        )
+        await update.message.reply_text(f"Found IDs: {ids_text}", parse_mode="HTML")
+    else:
+        await update.message.reply_text("No character found.")
+
+
+# ==========================================
+# Gift, Trade, Give, Transfer & Sudo
+# ==========================================
+async def handle_gift_command(update: Update, context: CallbackContext):
+    message = update.message
+    sender_id = message.from_user.id
+
+    if not message.reply_to_message:
+        await message.reply_html(
+            "<b>You need to reply to a user's message to gift a character!</b>"
+        )
+        return
+
+    receiver = message.reply_to_message.from_user
+    if sender_id == receiver.id:
+        await message.reply_html("<b>You can't gift a character to yourself!</b>")
+        return
+
+    if len(context.args) != 1:
+        await message.reply_html("<b>You need to provide a character ID!</b>")
+        return
+
+    character_id = context.args[0]
+    async with storage_lock:
+        data = get_data()
+        sender = data["users"].get(str(sender_id))
+
+    character = next(
+        (
+            c
+            for c in (sender or {}).get("characters", [])
+            if isinstance(c, dict) and c.get("id") == character_id
+        ),
+        None,
+    )
+
+    if not character:
+        await message.reply_text("You don't have this character in your collection!")
+        return
+
+    if sender_id in pending_gifts:
+        await message.reply_html(
+            "<b>You already have a pending gift. Confirm or cancel it first.</b>"
+        )
+        return
+
+    pending_gifts[sender_id] = {
+        "character": character,
+        "receiver_id": receiver.id,
+        "receiver_username": receiver.username,
+        "receiver_first_name": receiver.first_name,
+    }
+
+    caption = (
+        f"<b>Do you really want to gift this character to {escape(receiver.first_name)}?</b>\n"
+        f"<b>Name: {escape(character['name'])}</b>\n"
+        f"<b>ID: {escape(str(character['id']))}</b>\n"
+        f"<b>Rarity: {escape(character.get('rarity', ''))}</b>"
+    )
+    keyboard = InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("Confirm ✅", callback_data="confirm_gift")],
+            [InlineKeyboardButton("Cancel ❌", callback_data="cancel_gift")],
+        ]
+    )
+    await message.reply_text(caption, reply_markup=keyboard, parse_mode="HTML")
+
+
+async def gift_callback_query(update: Update, context: CallbackContext):
+    query = update.callback_query
+    sender_id = query.from_user.id
+
+    if sender_id not in pending_gifts:
+        await query.answer("No pending gift found.", show_alert=True)
+        return
+
+    gift = pending_gifts[sender_id]
+    receiver_id = gift["receiver_id"]
+
+    if query.data == "confirm_gift":
+        async with storage_lock:
+            data = get_data()
+            s_doc = data["users"].setdefault(
+                str(sender_id), {"id": sender_id, "characters": []}
+            )
+            r_doc = data["users"].setdefault(
+                str(receiver_id),
+                {
+                    "id": receiver_id,
+                    "username": gift["receiver_username"],
+                    "first_name": gift["receiver_first_name"],
+                    "characters": [],
+                },
+            )
+            if gift["character"] in s_doc.get("characters", []):
+                s_doc["characters"].remove(gift["character"])
+            r_doc.setdefault("characters", []).append(gift["character"])
+            mark_dirty_and_save(data)
+
+        del pending_gifts[sender_id]
+        await query.message.edit_text(
+            f"🎁 Successfully gifted to {gift['receiver_first_name']}!"
+        )
+    elif query.data == "cancel_gift":
+        del pending_gifts[sender_id]
+        await query.message.edit_text("❌️ Gifting cancelled.")
+
+
+async def handle_trade_command(update: Update, context: CallbackContext):
+    message = update.message
+    sender_id = message.from_user.id
+
+    if not message.reply_to_message:
+        await message.reply_html(
+            "<b>You need to reply to a user's message to trade!</b>"
+        )
+        return
+
+    receiver_id = message.reply_to_message.from_user.id
+    if sender_id == receiver_id:
+        await message.reply_html("<b>You can't trade with yourself!</b>")
+        return
+
+    if len(context.args) != 2:
+        await message.reply_html("<b>Provide two character IDs: /trade id1 id2</b>")
+        return
+
+    sender_char_id, receiver_char_id = context.args[0], context.args[1]
+    async with storage_lock:
+        data = get_data()
+        sender = data["users"].get(str(sender_id))
+        receiver = data["users"].get(str(receiver_id))
+
+    sender_char = next(
+        (
+            c
+            for c in (sender or {}).get("characters", [])
+            if c.get("id") == sender_char_id
+        ),
+        None,
+    )
+    receiver_char = next(
+        (
+            c
+            for c in (receiver or {}).get("characters", [])
+            if c.get("id") == receiver_char_id
+        ),
+        None,
+    )
+
+    if not sender_char or not receiver_char:
+        await message.reply_text("One of the characters was not found in collections.")
+        return
+
+    pending_trades_map[(sender_id, receiver_id)] = {
+        "sender_character_id": sender_char_id,
+        "receiver_character_id": receiver_char_id,
+    }
+
+    keyboard = InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("Confirm ✅", callback_data="confirm_trade")],
+            [InlineKeyboardButton("Cancel ❌", callback_data="cancel_trade")],
+        ]
+    )
+    mention = mention_html(
+        message.reply_to_message.from_user.id,
+        message.reply_to_message.from_user.first_name,
+    )
+    await message.reply_html(
+        f"{mention}, do you accept this trade?", reply_markup=keyboard
+    )
+
+
+async def trade_callback_query(update: Update, context: CallbackContext):
+    query = update.callback_query
+    receiver_id = query.from_user.id
+
+    for (sender_id, _receiver_id), trade_data in list(pending_trades_map.items()):
+        if _receiver_id == receiver_id:
+            break
+    else:
+        await query.answer("This is not for you!", show_alert=True)
+        return
+
+    if query.data == "confirm_trade":
+        async with storage_lock:
+            data = get_data()
+            s_doc = data["users"].get(str(sender_id))
+            r_doc = data["users"].get(str(receiver_id))
+
+            s_char = next(
+                (
+                    c
+                    for c in (s_doc or {}).get("characters", [])
+                    if c.get("id") == trade_data["sender_character_id"]
+                ),
+                None,
+            )
+            r_char = next(
+                (
+                    c
+                    for c in (r_doc or {}).get("characters", [])
+                    if c.get("id") == trade_data["receiver_character_id"]
+                ),
+                None,
+            )
+
+            if not s_char or not r_char:
+                del pending_trades_map[(sender_id, receiver_id)]
+                await query.message.edit_text("Character no longer available.")
+                return
+
+            s_doc["characters"].remove(s_char)
+            r_doc["characters"].remove(r_char)
+            s_doc["characters"].append(r_char)
+            r_doc["characters"].append(s_char)
+            mark_dirty_and_save(data)
+
+        del pending_trades_map[(sender_id, receiver_id)]
+        await query.message.edit_text("🎁 Trade completed successfully!")
+    elif query.data == "cancel_trade":
+        del pending_trades_map[(sender_id, receiver_id)]
+        await query.message.edit_text("❌️ Trade canceled.")
+
+
+async def give_character_command(update: Update, context: CallbackContext):
+    if not await is_admin_or_sudo(update.effective_user.id):
+        await update.message.reply_text("You are not authorized to use this command.")
+        return
+    if not update.message.reply_to_message or len(context.args) != 1:
+        await update.message.reply_text("Reply to a user with: /give <character_id>")
+        return
+
+    receiver = update.message.reply_to_message.from_user
+    async with storage_lock:
+        data = get_data()
+        character = data["characters"].get(context.args[0])
+        if not character:
+            await update.message.reply_text("Character not found.")
+            return
+        u_doc = data["users"].setdefault(
+            str(receiver.id),
+            {
+                "id": receiver.id,
+                "first_name": receiver.first_name,
+                "username": receiver.username,
+                "tokens": 500,
+                "characters": [],
+                "favorites": [],
+            },
+        )
+        u_doc.setdefault("characters", []).append(character)
+        mark_dirty_and_save(data)
+
+    await update.message.reply_photo(
+        photo=character["img_url"],
+        caption=(
+            f"🍀 Added to {receiver.id}\n"
+            f"🍥 Name : {character['name']}\n"
+            f"🆔 ID : {character['id']}"
+        ),
+    )
+
+
+async def add_sudo_command(update: Update, context: CallbackContext):
+    if int(update.effective_user.id) != int(ADMIN_ID):
+        await update.message.reply_text("You are not authorized to use this command.")
+        return
+    if not update.message.reply_to_message:
+        await update.message.reply_text("Reply to a user to add as sudo.")
+        return
+
+    target = update.message.reply_to_message.from_user
+    sudo_title = " ".join(context.args) if context.args else "Sudo User"
+    async with storage_lock:
+        data = get_data()
+        data["sudo_users"][str(target.id)] = {
+            "id": target.id,
+            "user_id": target.id,
+            "username": target.username or target.first_name,
+            "sudo_title": sudo_title,
+        }
+        mark_dirty_and_save(data)
+
+    await update.message.reply_text(f"Added {target.first_name} as sudo.")
+
+
+async def remove_sudo_command(update: Update, context: CallbackContext):
+    if int(update.effective_user.id) != int(ADMIN_ID):
+        await update.message.reply_text("You are not authorized to use this command.")
+        return
+    if not update.message.reply_to_message:
+        await update.message.reply_text("Reply to a user to remove from sudo.")
+        return
+
+    uid = str(update.message.reply_to_message.from_user.id)
+    async with storage_lock:
+        data = get_data()
+        data["sudo_users"].pop(uid, None)
+        mark_dirty_and_save(data)
+
+    await update.message.reply_text("Removed from sudo users.")
+
+
+async def sudo_list_command(update: Update, context: CallbackContext):
+    if not await is_admin_or_sudo(update.effective_user.id):
+        await update.message.reply_text("You are not authorized to view the sudo list.")
+        return
+
+    async with storage_lock:
+        data = get_data()
+        users = list(data["sudo_users"].values())
+
+    if not users:
+        await update.message.reply_text("No sudo users found.")
+        return
+
+    text = "Sudo Users:\n" + "\n".join(
+        f"- {u.get('user_id', u.get('id'))} (@{u.get('username')}) [{u.get('sudo_title')}]"
+        for u in users
+    )
+    await update.message.reply_text(text)
+
+
+async def transfer(update: Update, context: CallbackContext):
+    if int(update.effective_user.id) != int(ADMIN_ID):
+        await update.message.reply_text("You are not authorized to use this command.")
+        return
+    if len(context.args) != 2:
+        await update.message.reply_text("Use: /transfer <sender_id> <receiver_id>")
+        return
+
+    sender_id, receiver_id = int(context.args[0]), int(context.args[1])
+    context.user_data["transfer"] = {
+        "sender_id": sender_id,
+        "receiver_id": receiver_id,
+    }
+    keyboard = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    "✅ Yes, Transfer", callback_data="confirm_transfer"
+                ),
+                InlineKeyboardButton(
+                    "❌ No, Cancel", callback_data="cancel_transfer"
+                ),
+            ]
+        ]
+    )
+    await update.message.reply_text(
+        f"Transfer all characters from {sender_id} to {receiver_id}?",
+        reply_markup=keyboard,
+    )
+
+
+async def transfer_confirm(update: Update, context: CallbackContext):
+    query = update.callback_query
+    await query.answer()
+    t_data = context.user_data.get("transfer")
+    if query.data == "confirm_transfer" and t_data:
+        s_key = str(t_data["sender_id"])
+        r_key = str(t_data["receiver_id"])
+        async with storage_lock:
+            data = get_data()
+            s_doc = data["users"].setdefault(
+                s_key, {"id": t_data["sender_id"], "characters": []}
+            )
+            r_doc = data["users"].setdefault(
+                r_key, {"id": t_data["receiver_id"], "characters": []}
+            )
+            r_doc.setdefault("characters", []).extend(s_doc.get("characters", []))
+            s_doc["characters"] = []
+            mark_dirty_and_save(data)
+        await query.edit_message_text("All characters transferred!")
+    elif query.data == "cancel_transfer":
+        await query.edit_message_text("Transfer canceled.")
+
+
+# ==========================================
+# Harem & Leaderboard (No Default Link Needed)
+# ==========================================
+async def harem(update: Update, context: CallbackContext, page=0, edit=False) -> None:
+    user_id = update.effective_user.id
+    async with storage_lock:
+        data = get_data()
+        user = data["users"].get(str(user_id))
+
+    if not user:
+        await update.message.reply_text("Use /start first.")
+        return
+
+    characters = [c for c in user.get("characters", []) if isinstance(c, dict)]
+    if not characters:
+        await update.message.reply_text("You don't have any characters yet.")
+        return
+
+    characters = sorted(
+        characters, key=lambda x: (x.get("anime", ""), str(x.get("id", "")))
+    )
+    counts = {k: len(list(v)) for k, v in groupby(characters, key=lambda x: x["id"])}
+    total_pages = max(1, math.ceil(len(characters) / 10))
+    page = 0 if page < 0 or page >= total_pages else page
+
+    msg_text = (
+        f"<b>{escape(update.effective_user.first_name)}'s Collection - "
+        f"Page {page + 1}/{total_pages}</b>\n"
+    )
+    current_chars = characters[page * 10 : (page + 1) * 10]
+    for anime, group_items in groupby(current_chars, key=lambda x: x.get("anime", "")):
+        msg_text += f"\n⌬ <b>{escape(anime)}</b>\n"
+        seen_ids = set()
+        for c in group_items:
+            cid = c["id"]
+            if cid not in seen_ids:
+                rarity_first = c.get("rarity", "✨")[0]
+                msg_text += (
+                    f"ID: <b>{escape(str(cid))}</b> ⌠ {rarity_first} ⌡ "
+                    f"<b>{escape(c['name'])} ×{counts[cid]}</b>\n"
+                )
+                seen_ids.add(cid)
+
+    nav = []
+    if page > 0:
+        nav.append(
+            InlineKeyboardButton("Prev", callback_data=f"harem:{page - 1}:{user_id}")
+        )
+    if page < total_pages - 1:
+        nav.append(
+            InlineKeyboardButton("Next", callback_data=f"harem:{page + 1}:{user_id}")
+        )
+    reply_markup = InlineKeyboardMarkup([nav]) if nav else None
+
+    target_msg = update.message or update.callback_query.message
+    fav_id = (user.get("favorites") or [None])[0]
+    fav_char = next((c for c in characters if c.get("id") == fav_id), None)
+    photo_url = (fav_char or characters[0]).get("img_url")
+
+    if photo_url:
+        if edit:
+            await target_msg.edit_caption(
+                caption=msg_text, reply_markup=reply_markup, parse_mode="HTML"
+            )
+        else:
+            await target_msg.reply_photo(
+                photo=photo_url,
+                caption=msg_text,
+                reply_markup=reply_markup,
+                parse_mode="HTML",
+            )
+    else:
+        if edit:
+            await target_msg.edit_text(
+                text=msg_text, reply_markup=reply_markup, parse_mode="HTML"
+            )
+        else:
+            await target_msg.reply_text(
+                text=msg_text, reply_markup=reply_markup, parse_mode="HTML"
+            )
+
+
+async def harem_callback(update: Update, context: CallbackContext) -> None:
+    query = update.callback_query
+    _, page, user_id = query.data.split(":")
+    if query.from_user.id != int(user_id):
+        await query.answer("It's Not Your Collection!", show_alert=True)
+        return
+    await query.answer()
+    await harem(update, context, int(page), edit=True)
+
+
+async def leaderboard(update: Update, context: CallbackContext) -> None:
+    async with storage_lock:
+        data = get_data()
+        users = list(data["users"].values())
+
+    ranked = sorted(
+        users, key=lambda u: len(u.get("characters", [])), reverse=True
+    )[:10]
+    lines = ["<b>Top 10 Collectors:</b>\n───────────────────"]
+    for i, u in enumerate(ranked, start=1):
+        name = escape(str(u.get("first_name") or "Unknown"))
+        cnt = len(u.get("characters", []))
+        lines.append(f"{i}. <b>{name}</b> - <b>{cnt}</b>")
+    await update.message.reply_text("\n".join(lines), parse_mode="HTML")
+
+
+async def stats(update: Update, context: CallbackContext) -> None:
+    if int(update.effective_user.id) != int(ADMIN_ID):
+        await update.message.reply_text("You are not authorized to use this command.")
+        return
+    async with storage_lock:
+        data = get_data()
+        user_count = len(data["users"])
+        group_count = len(data["groups"])
+    await update.message.reply_text(
+        f"Total Users: {user_count}\nTotal Groups: {group_count}"
+    )
+
+
+async def ping(update: Update, context: CallbackContext) -> None:
+    if not await is_admin_or_sudo(update.effective_user.id):
+        await update.message.reply_text("Admin / Sudo only.")
+        return
+    start_t = time.time()
+    m = await update.message.reply_text("Pong!")
+    ms = round((time.time() - start_t) * 1000, 2)
+    await m.edit_text(f"Pong! {ms}ms")
+
+
+# ==========================================
+# Inline Search
+# ==========================================
+async def inlinequery(update: Update, context: CallbackContext) -> None:
+    query = update.inline_query.query or ""
+    offset = int(update.inline_query.offset) if update.inline_query.offset else 0
+
+    async with storage_lock:
+        data = get_data()
+
+    if query.startswith("collection."):
+        parts = query.split(" ", 1)
+        uid_str = parts[0].split(".", 1)[1]
+        search_term = parts[1] if len(parts) > 1 else ""
+        if uid_str.isdigit():
+            user = data["users"].get(uid_str)
+            chars = list(
+                {v["id"]: v for v in (user or {}).get("characters", [])}.values()
+            )
+            if search_term:
+                rx = re.compile(re.escape(search_term), re.IGNORECASE)
+                chars = [
+                    c
+                    for c in chars
+                    if rx.search(c.get("name", ""))
+                    or rx.search(c.get("anime", ""))
+                    or rx.search(str(c.get("id", "")))
+                ]
+        else:
+            chars = []
+    elif query:
+        rx = re.compile(re.escape(query), re.IGNORECASE)
+        chars = [
+            c
+            for c in data["characters"].values()
+            if rx.search(c.get("name", ""))
+            or rx.search(c.get("anime", ""))
+            or rx.search(str(c.get("id", "")))
+        ]
+    else:
+        chars = list(data["characters"].values())
+
+    page_chars = chars[offset : offset + 50]
+    next_offset = str(offset + len(page_chars))
+
+    results = []
+    for c in page_chars:
+        if not c.get("img_url"):
+            continue
+        rarity_str = c.get("rarity", "✨ Normal")
+        caption = (
+            f"<b>{escape(str(c['id']))}:</b> {escape(c['name'])}\n"
+            f"<b>{escape(c['anime'])}</b>\n"
+            f"(<b>{rarity_str[0]} 𝙍𝘼𝙍𝙄𝙏𝙔:</b> {escape(rarity_str[2:])})"
+        )
+        results.append(
+            InlineQueryResultPhoto(
+                id=f"{c['id']}_{offset}_{time.time()}",
+                photo_url=c["img_url"],
+                thumbnail_url=c["img_url"],
+                caption=caption,
+                parse_mode="HTML",
+            )
+        )
+
+    await update.inline_query.answer(results, next_offset=next_offset, cache_time=5)
+
+
+# ==========================================
+# Upload, Delete & Update to CARD_CHANNEL_ID
+# ==========================================
+WRONG_FORMAT_TEXT = (
+    "Format: /upload <img_url> <character-name> <anime-name> <rarity 1-6> <event 1-17>\n"
+    "Rarity: 1 (🟢 Common), 2 (🟣 Rare), 3 (🟡 Legendary), 4 (💮 Special), 5 (🔮 Premium), 6 (🎗️ Supreme)"
+)
+
+RARITY_MAP = {
+    1: "🟢 Common",
+    2: "🟣 Rare",
+    3: "🟡 Legendary",
+    4: "💮 Special Edition",
+    5: "🔮 Premium Edition",
+    6: "🎗️ Supreme",
+}
+
+EVENT_MAPPING = {
+    1: {"name": "Summer", "sign": "🏖"},
+    2: {"name": "Kimono", "sign": "👘"},
+    3: {"name": "Winter", "sign": "☃️"},
+    4: {"name": "Valentine", "sign": "💞"},
+    5: {"name": "School", "sign": "🎒"},
+    6: {"name": "Halloween", "sign": "🎃"},
+    7: {"name": "Game", "sign": "🎮"},
+    8: {"name": "Tuxedo", "sign": "🎩"},
+    9: {"name": "Duo", "sign": "👥"},
+    10: {"name": "Maid", "sign": "🧹"},
+    11: {"name": "Monsoon", "sign": "☔"},
+    12: {"name": "Bunny", "sign": "🐰"},
+    13: {"name": "Group", "sign": "🤝🏻"},
+    14: {"name": "Saree", "sign": "🥻"},
+    15: {"name": "Christmas", "sign": "🎄"},
+    16: {"name": "Lord", "sign": "👑"},
+    17: None,
+}
+
+
+async def upload(update: Update, context: CallbackContext) -> None:
+    if not await is_admin_or_sudo(update.effective_user.id):
+        await update.message.reply_text("Ask My Admin...")
+        return
+
+    args = context.args
+    if len(args) != 5:
+        await update.message.reply_text(WRONG_FORMAT_TEXT)
+        return
+
+    img_url = args[0]
+    character_name = args[1].replace("-", " ").title()
+    anime_name = args[2].replace("-", " ").title()
+
+    try:
+        with urllib.request.urlopen(img_url, timeout=10):
+            pass
+    except Exception:
+        await update.message.reply_text("Invalid or unreachable image URL.")
+        return
+
+    try:
+        rarity = RARITY_MAP[int(args[3])]
+    except (KeyError, ValueError):
+        await update.message.reply_text("Invalid rarity. Use 1 to 6.")
+        return
+
+    try:
+        event = EVENT_MAPPING.get(int(args[4]))
+    except ValueError:
+        await update.message.reply_text("Invalid event number. Use 1 to 17.")
+        return
+
+    async with storage_lock:
+        data = get_data()
+        data["seq"] = data.get("seq", 0) + 1
+        char_id = str(data["seq"]).zfill(2)
+
+    caption = (
+        f"<b>{escape(char_id)}:</b> {escape(character_name)}\n"
+        f"<b>{escape(anime_name)}</b>\n"
+        f"(<b>{rarity[0]} 𝙍𝘼𝙍𝙄𝙏𝙔:</b> {escape(rarity[2:])})"
+        + (f"\n<b>Event:</b> {event['name']} {event['sign']}" if event else "")
+    )
+
+    try:
+        sent_msg = await context.bot.send_photo(
+            chat_id=CARD_CHANNEL_ID,
+            photo=img_url,
+            caption=caption,
+            parse_mode="HTML",
+        )
+        character = {
+            "id": char_id,
+            "img_url": img_url,
+            "name": character_name,
+            "anime": anime_name,
+            "rarity": rarity,
+            "event": event,
+            "message_id": sent_msg.message_id,
+        }
+        async with storage_lock:
+            data = get_data()
+            data["characters"][char_id] = character
+            mark_dirty_and_save(data)
+        await update.message.reply_text(f"Card uploaded! ID: {char_id}")
+    except Exception as e:
+        await update.message.reply_text(f"Failed to post to channel: {e}")
+
+
+async def delete(update: Update, context: CallbackContext) -> None:
+    if not await is_admin_or_sudo(update.effective_user.id):
+        await update.message.reply_text("Ask My Admin...")
+        return
+    if len(context.args) != 1:
+        await update.message.reply_text("Use: /delete <ID>")
+        return
+
+    cid = context.args[0]
+    async with storage_lock:
+        data = get_data()
+        char = data["characters"].pop(cid, None)
+        if char:
+            mark_dirty_and_save(data)
+
+    if char:
+        if char.get("message_id"):
+            try:
+                await context.bot.delete_message(
+                    chat_id=CARD_CHANNEL_ID, message_id=char["message_id"]
+                )
+            except Exception:
+                pass
+        await update.message.reply_text("Deleted!")
+    else:
+        await update.message.reply_text("Character not found.")
+
+
+async def update_character(update: Update, context: CallbackContext) -> None:
+    if not await is_admin_or_sudo(update.effective_user.id):
+        await update.message.reply_text("Ask My Admin...")
+        return
+    if len(context.args) != 3:
+        await update.message.reply_text(
+            "Use: /update <id> <name|anime|img_url|rarity> <value>"
+        )
+        return
+
+    cid, field, raw_val = context.args
+    if field not in ("name", "anime", "img_url", "rarity"):
+        await update.message.reply_text("Invalid field.")
+        return
+
+    if field in ("name", "anime"):
+        new_val = raw_val.replace("-", " ").title()
+    elif field == "rarity":
+        try:
+            new_val = RARITY_MAP[int(raw_val)]
+        except (KeyError, ValueError):
+            await update.message.reply_text("Invalid rarity. Use 1 to 6.")
+            return
+    else:
+        new_val = raw_val
+
+    async with storage_lock:
+        data = get_data()
+        char = data["characters"].get(cid)
+        if not char:
+            await update.message.reply_text("Character not found.")
+            return
+        char[field] = new_val
+        mark_dirty_and_save(data)
+
+    await update.message.reply_text("Updated!")
+
+
+# ==========================================
+# Render + UptimeRobot HTTP Server
+# ==========================================
+async def _health_handler(request: web.Request) -> web.Response:
+    return web.Response(text="OK", status=200)
+
+
+async def start_keepalive_server() -> web.AppRunner:
+    app = web.Application()
+    app.router.add_get("/", _health_handler)
+    app.router.add_get("/health", _health_handler)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, HOST, PORT)
+    await site.start()
+    LOGGER.info(f"Keep-alive HTTP server listening on http://{HOST}:{PORT}")
+    return runner
+
+
+def build_application() -> Application:
+    app = Application.builder().token(BOT_TOKEN).build()
+
+    app.add_handler(CommandHandler("start", start, block=False))
+    app.add_handler(CommandHandler("grab", guess, block=False))
+    app.add_handler(CommandHandler("w", reveal_character_name, block=False))
+    app.add_handler(CommandHandler("fav", fav))
+    app.add_handler(CallbackQueryHandler(handle_yes, pattern="^yes_"))
+    app.add_handler(CallbackQueryHandler(handle_no, pattern="^no_"))
+
+    app.add_handler(CommandHandler("changetime", change_time, block=False))
+    app.add_handler(CommandHandler("ctime", change_time_sudo, block=False))
+    app.add_handler(CommandHandler("broadcast", broadcast, block=False))
+    app.add_handler(CommandHandler("syncdata", sync_channel_command, block=False))
+
+    app.add_handler(CommandHandler("check", check_character, block=False))
+    app.add_handler(
+        CallbackQueryHandler(handle_callback_query, pattern="^slaves_", block=False)
+    )
+    app.add_handler(CommandHandler("find", find_char_command, block=False))
+
+    app.add_handler(CommandHandler("gift", handle_gift_command))
+    app.add_handler(
+        CallbackQueryHandler(
+            gift_callback_query, pattern="^confirm_gift$|^cancel_gift$", block=False
+        )
+    )
+
+    app.add_handler(CommandHandler("trade", handle_trade_command, block=False))
+    app.add_handler(
+        CallbackQueryHandler(
+            trade_callback_query, pattern="^confirm_trade$|^cancel_trade$", block=False
+        )
+    )
+
+    app.add_handler(CommandHandler("give", give_character_command))
+    app.add_handler(CommandHandler("addsudo", add_sudo_command))
+    app.add_handler(CommandHandler("sudoremove", remove_sudo_command))
+    app.add_handler(CommandHandler("sudolist", sudo_list_command))
+    app.add_handler(CommandHandler("transfer", transfer))
+    app.add_handler(
+        CallbackQueryHandler(
+            transfer_confirm, pattern="^confirm_transfer$|^cancel_transfer$"
+        )
+    )
+
+    app.add_handler(CommandHandler(["myslave", "slaves"], harem, block=False))
+    app.add_handler(
+        CallbackQueryHandler(harem_callback, pattern="^harem:", block=False)
+    )
+    app.add_handler(CommandHandler("gstop", leaderboard, block=False))
+    app.add_handler(CommandHandler("stats", stats, block=False))
+    app.add_handler(CommandHandler("ping", ping))
+
+    app.add_handler(InlineQueryHandler(inlinequery, block=False))
+
+    app.add_handler(CommandHandler("upload", upload, block=False))
+    app.add_handler(CommandHandler("delete", delete, block=False))
+    app.add_handler(CommandHandler("update", update_character, block=False))
+
+    app.add_handler(
+        MessageHandler(tg_filters.ALL, message_counter, block=False)
+    )
+    return app
+
+
+async def run_bot_and_server() -> None:
+    runner = await start_keepalive_server()
+    tg_app = build_application()
+
+    await tg_app.initialize()
+    await init_storage(tg_app.bot)
+    await tg_app.start()
+    await tg_app.updater.start_polling(drop_pending_updates=True)
+    LOGGER.info(
+        "Bot started with Channel Data Storage + Render + UptimeRobot keep-alive"
+    )
+
+    try:
+        while True:
+            await asyncio.sleep(3600)
+    finally:
+        if _sync_task and not _sync_task.done():
+            _sync_task.cancel()
+        try:
+            await flush_channel_now()
+        except Exception:
+            pass
+        await tg_app.updater.stop()
+        await tg_app.stop()
+        await tg_app.shutdown()
+        await runner.cleanup()
+
+
+def main() -> None:
+    asyncio.run(run_bot_and_server())
+
+
+if __name__ == "__main__":
+    main()
