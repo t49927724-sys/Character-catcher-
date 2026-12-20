@@ -1,0 +1,42 @@
+name: Run Telegram Card Bot
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 */5 * * *"
+
+concurrency:
+  group: telegram-card-bot
+  cancel-in-progress: false
+
+jobs:
+  run-bot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install python-telegram-bot==21.6
+
+      - name: Run bot
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          ADMIN_ID: ${{ vars.ADMIN_ID || secrets.ADMIN_ID }}
+          CARD_CHANNEL_ID: ${{ vars.CARD_CHANNEL_ID || secrets.CARD_CHANNEL_ID }}
+          DATA_CHANNEL_ID: ${{ vars.DATA_CHANNEL_ID || secrets.DATA_CHANNEL_ID }}
+        run: |
+          python -u bot.py
